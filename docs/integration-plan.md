@@ -119,8 +119,150 @@ src/smith/services/
 ├── sensor_service.py       # 新增：对接传感器/IoT平台
 ├── personnel_service.py    # 新增：对接人员定位系统
 ├── knowledge_import.py     # 新增：历史数据导入工具
+├── ruoyi_client.py         # 新增：若依 API 统一调用封装
 └── data_source.py          # 新增：统一数据源配置
 ```
+
+## 若依框架 + MySQL 对接策略
+
+### 现状分析
+
+现有系统基于若依（RuoYi）框架，数据库为 MySQL。若依框架自带：
+
+- **REST API 自动生成** — 通过代码生成器，每张业务表已有标准 CRUD 接口（`/system/xxx/list`、`/system/xxx/{id}` 等）
+- **权限体系** — `sys_user`、`sys_role`、`sys_dept` 与业务表关联
+- **数据字典** — `sys_dict_data` 统管枚举值
+- **统一的响应格式** — `{code: 200, data: {...}, msg: "操作成功"}`
+
+### 对接方式：优先 API，备选直连
+
+```
+                 SMITH Service Layer
+                        │
+              ┌─────────┴─────────┐
+              ▼                   ▼
+       若依 REST API          MySQL 直连 (只读)
+    (优先、低侵入)           (复杂查询备选)
+```
+
+| 场景 | 推荐方式 | 原因 |
+|------|----------|------|
+| 查询人员资质 | 调若依 API `GET /system/user/list` | 已有接口，带权限过滤 |
+| 查询许可记录 | 调若依 API `GET /biz/permit/list` | 代码生成器已生成 |
+| 统计近3年隐患趋势 | MySQL 直连 `SELECT ... GROUP BY` | 若依 API 不支持复杂聚合 |
+| 查询部门树 | 调若依 API `GET /system/dept/list` | 若依已内置 |
+| 批量导入历史数据 | MySQL 直连 + 分批读取 | 避免 API 超时 |
+
+### ruoyi_client.py 示例
+
+```python
+# src/smith/services/ruoyi_client.py
+import httpx
+from smith.config import get_settings
+
+class RuoYiClient:
+    """若依框架 REST API 统一调用封装"""
+
+    def __init__(self):
+        settings = get_settings()
+        self.base_url = settings.ruoyi_api_url  # 例: http://10.0.1.5:8080
+        self.client = httpx.Client(timeout=30)
+        # 若依需要登录态，通过 Header 传递或先调 /login
+        self.token: str = ""
+
+    def _get(self, path: str, params: dict | None = None) -> dict:
+        resp = self.client.get(
+            f"{self.base_url}{path}",
+            params=params,
+            headers={"Authorization": f"Bearer {self.token}"},
+        )
+        return resp.json()
+
+    # ── 人员相关 ──
+    def get_user_by_id(self, user_id: str) -> dict:
+        """查人员信息 + 部门"""
+        return self._get(f"/system/user/{user_id}")
+
+    def list_users_by_dept(self, dept_id: str) -> list[dict]:
+        """查某部门下所有人员"""
+        r = self._get("/system/user/list", {"deptId": dept_id})
+        return r.get("rows", [])
+
+    # ── 许可相关 ──
+    def list_permits(self, **filters) -> list[dict]:
+        """查许可证列表（状态/类型/区域筛选）"""
+        return self._get("/biz/permit/list", filters).get("rows", [])
+
+    def get_permit(self, permit_id: str) -> dict:
+        return self._get(f"/biz/permit/{permit_id}").get("data", {})
+
+    # ── 巡检相关 ──
+    def list_findings(self, **filters) -> list[dict]:
+        """查隐患记录"""
+        return self._get("/biz/finding/list", filters).get("rows", [])
+
+    # ── 字典 ──
+    def get_dict(self, dict_type: str) -> dict[str, str]:
+        """获取若依数据字典（如隐患等级、作业类型）"""
+        r = self._get(f"/system/dict/data/type/{dict_type}")
+        return {d["dictValue"]: d["dictLabel"] for d in r.get("data", [])}
+```
+
+### MySQL 直连配置
+
+复杂查询场景下直连只读，在 `config.py` 中已有 `SMITH_DATABASE_URL` 配置：
+
+```bash
+# .env
+SMITH_DATABASE_URL=mysql+pymysql://readonly_user:password@10.0.1.5:3306/hse_db
+SMITH_RUOYI_API_URL=http://10.0.1.5:8080
+```
+
+```python
+# src/smith/storage/database.py
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from smith.config import get_settings
+
+_engine = create_engine(get_settings().database_url, pool_pre_ping=True)
+SessionLocal = sessionmaker(bind=_engine)
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+```
+
+### 与 SMITH 工具的整合点
+
+对照若依常见的业务表结构，工具对接映射：
+
+| SMITH 工具 | 若依业务表（示例） | 对接方式 |
+|------------|-------------------|----------|
+| `check_personnel_cert` | `sys_user` + `biz_worker_cert` | API |
+| `create_permit` | `biz_work_permit` | API |
+| `approve_permit` | `biz_work_permit` + `sys_user` | API |
+| `create_finding` | `biz_safety_finding` | API |
+| `query_sensor_data` | `iot_sensor_data`（或 IoT 平台 API） | MySQL / 外部 API |
+| `track_personnel` | `iot_personnel_location` | MySQL |
+| `generate_checklist` | `biz_inspection_template` | API |
+
+### 历史数据入向量库
+
+若依 MySQL 中的历史数据导入 ChromaDB：
+
+```
+MySQL 业务表                           ChromaDB
+─────────────                         ─────────
+biz_safety_finding (隐患台账)    ──→  文档: "2023年储罐区油污隐患..."
+biz_work_permit   (历史许可)     ──→  文档: "PTW-2023-xxx 动火作业..."
+biz_accident_log  (事故记录)     ──→  文档: "2022年管道泄漏事故..."
+sys_oss           (附件/照片)    ──→  待多模态模型支持后使用
+```
+
+`knowledge_import.py` 负责从 MySQL 分批读取 → 拼接文本 → Embedding → 写入 ChromaDB，支持增量更新。
 
 每个 Service 封装一种数据源的访问逻辑，内部处理连接池、重试、缓存。工具层只调用 Service，不感知底层数据库类型和表结构。
 
